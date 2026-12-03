@@ -35,6 +35,15 @@ or add entries dynamically at runtime::
 Then you can use the mock connection as a normal connection to an LDAP server.
 
 .. note::
+    To share search results with other people without leaking the real directory
+    names and account attributes, use :class:`ldap3.FixtureScope` with
+    ``response_to_json(fixture_scope=scope)`` /
+    ``response_to_ldif(fixture_scope=scope)`` and load the resulting file with
+    ``connection.strategy.entries_from_json(path, fixture=True)`` into a
+    schema-less Mock.  See :doc:`fixtures` for the full export and replay
+    workflow.
+
+.. note::
     The MockBaseStrategy provides only Simple Authentication bind. You can bind to any object in the dict that has a **userPassword** attribute
     (either single or multi-valued). The password must be stored as cleartext. You cannot use the ``auto_bind`` parameter because the DIT is
     populated after the creation of the Connection object.

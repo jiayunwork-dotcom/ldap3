@@ -66,6 +66,7 @@ Contents
    utils
    logging
    mocking
+   fixtures
    testing
    changelog
 

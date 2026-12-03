@@ -72,6 +72,7 @@ from .exceptions import LDAPUnknownStrategyError, LDAPBindError, LDAPUnknownAuth
 from ..utils.conv import escape_bytes, prepare_for_stream, check_json_dict, format_json, to_unicode
 from ..utils.log import log, log_enabled, ERROR, BASIC, PROTOCOL, EXTENDED, get_library_log_hide_sensitive_data
 from ..utils.dn import safe_dn
+from ..utils.fixture import FixtureScope, build_fixture_entries
 from ..utils.port_validators import check_port_and_port_list
 
 
@@ -1522,10 +1523,38 @@ class Connection(object):
                          all_base64=False,
                          line_separator=None,
                          sort_order=None,
-                         stream=None):
+                         stream=None,
+                         fixture_scope=None):
         with self.connection_lock:
             if search_result is None:
                 search_result = self.response
+
+            if fixture_scope is not None:
+                if not isinstance(fixture_scope, FixtureScope):
+                    raise TypeError('fixture_scope must be a ldap3.FixtureScope instance')
+                if isinstance(search_result, SEQUENCE_TYPES):
+                    # Build and validate the complete sanitized document before
+                    # writing anything to the stream, so a bad DN or reference
+                    # never leaves a partial LDIF result behind.
+                    fixture_entries = build_fixture_entries(search_result, fixture_scope)
+                    ldif_entries = [
+                        {'type': 'searchResEntry',
+                         'dn': entry['dn'],
+                         'raw_attributes': dict((attribute_name,
+                                                 [reference.encode('utf-8') for reference in entry['raw'][attribute_name]])
+                                                for attribute_name in entry['raw'])}
+                        for entry in fixture_entries]
+                    ldif_lines = operation_to_ldif('searchResponse', ldif_entries, all_base64, sort_order=sort_order)
+                    ldif_lines = add_ldif_header(ldif_lines)
+                    line_separator = line_separator or linesep
+                    ldif_output = line_separator.join(ldif_lines)
+                    if log_enabled(BASIC):
+                        log(BASIC, 'building fixture LDIF output <%s> for <%s>', ldif_output, self)
+                    if stream:
+                        stream.write(prepare_for_stream(ldif_output + line_separator + line_separator))
+                    return ldif_output
+
+                return None
 
             if isinstance(search_result, SEQUENCE_TYPES):
                 ldif_lines = operation_to_ldif('searchResponse', search_result, all_base64, sort_order=sort_order)
@@ -1550,11 +1579,36 @@ class Connection(object):
                          sort=True,
                          stream=None,
                          checked_attributes=True,
-                         include_empty=True):
+                         include_empty=True,
+                         fixture_scope=None):
 
         with self.connection_lock:
             if search_result is None:
                 search_result = self.response
+
+            if fixture_scope is not None:
+                if not isinstance(fixture_scope, FixtureScope):
+                    raise TypeError('fixture_scope must be a ldap3.FixtureScope instance')
+                if isinstance(search_result, SEQUENCE_TYPES):
+                    # All DN parsing, UTF-8 decoding, validation and label
+                    # assignment happen before serialization and before any
+                    # write to the stream.
+                    fixture_entries = build_fixture_entries(search_result, fixture_scope)
+                    json_dict = {'entries': fixture_entries}
+
+                    if str is bytes:  # Python 2
+                        check_json_dict(json_dict)
+
+                    json_output = json.dumps(json_dict, ensure_ascii=True, sort_keys=sort, indent=indent, check_circular=True, default=format_json, separators=(',', ': '))
+
+                    if log_enabled(BASIC):
+                        log(BASIC, 'building fixture JSON output <%s> for <%s>', json_output, self)
+                    if stream:
+                        stream.write(json_output)
+
+                    return json_output
+
+                return None
 
             if isinstance(search_result, SEQUENCE_TYPES):
                 json_dict = dict()

@@ -1,3 +1,7 @@
+# unreleased
+    - new feature: FixtureScope for privacy-preserving Mock replay fixtures; response_to_json() and response_to_ldif() accept fixture_scope=FixtureScope() to replace every DN suffix level with a stable cn=<32 lowercase hex> label and to sanitize member/manager references
+    - new feature: MockBaseStrategy.entries_from_json(path, fixture=True) strictly validates and atomically imports FixtureScope JSON into a schema-less Mock, skipping entries with identical member/manager reference lists and raising LDAPDefinitionError on format, schema or same-DN/value conflicts
+
 # 2.10.2rc4 . 2026.04.18
     - fixed IndexError in auto_range search when response has no ranged attributes
     - fixed TypeError in format_ad_timedelta with malformed AD timestamps

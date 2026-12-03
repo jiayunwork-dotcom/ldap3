@@ -24,7 +24,7 @@
 # If not, see <http://www.gnu.org/licenses/>.
 
 import socket
-from threading import Lock
+from threading import Lock, RLock
 from datetime import datetime, MINYEAR
 
 from .. import DSA, SCHEMA, ALL, BASE, get_config_parameter, OFFLINE_EDIR_8_8_8, OFFLINE_EDIR_9_1_4, OFFLINE_AD_2012_R2, OFFLINE_SLAPD_2_4, OFFLINE_DS389_1_3_3, SEQUENCE_TYPES, IP_SYSTEM_DEFAULT, IP_V4_ONLY, IP_V6_ONLY, IP_V4_PREFERRED, IP_V6_PREFERRED, STRING_TYPES
@@ -189,7 +189,9 @@ class Server(object):
         self.get_info = get_info
         self._dsa_info = None
         self._schema_info = None
-        self.dit_lock = Lock()
+        # Reentrant so an atomic batch commit can call add_entry() while the
+        # caller already holds the DIT lock.
+        self.dit_lock = RLock()
         self.custom_formatter = formatter
         self.custom_validator = validator
         self._address_info = []  # property self.address_info resolved at open time (or when check_availability is called)

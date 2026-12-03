@@ -48,6 +48,7 @@ from ..core.results import RESULT_SUCCESS, RESULT_OPERATIONS_ERROR, RESULT_UNAVA
     RESULT_COMPARE_FALSE, RESULT_NO_SUCH_ATTRIBUTE, RESULT_UNWILLING_TO_PERFORM, RESULT_PROTOCOL_ERROR, RESULT_CONSTRAINT_VIOLATION, RESULT_NOT_ALLOWED_ON_RDN
 from ..utils.ciDict import CaseInsensitiveDict
 from ..utils.dn import to_dn, safe_dn, safe_rdn
+from ..utils.fixture import FIXTURE_ATTRIBUTE_NAMES, read_fixture_json_file, validate_fixture_definition
 from ..protocol.sasl.sasl import validate_simple_password
 from ..protocol.formatters.standard import find_attribute_validator, format_attribute_values
 from ..protocol.rfc2696 import paged_search_control
@@ -259,11 +260,102 @@ class MockBaseStrategy(object):
                 return True
             return False
 
-    def entries_from_json(self, json_entry_file):
+    def entries_from_json(self, json_entry_file, fixture=False):
+        if fixture:
+            return self.entries_from_fixture_json(json_entry_file)
+
         target = open(json_entry_file, 'r')
-        definition = json.load(target, object_hook=json_hook)
+        try:
+            definition = json.load(target, object_hook=json_hook)
+        finally:
+            target.close()
         self.entries_from_dict(definition)
-        target.close()
+
+    def entries_from_fixture_json(self, json_entry_file):
+        """Load a sanitized ``FixtureScope`` JSON document into a schema-less
+        Mock DIT as a single atomic batch.
+
+        The document is strictly validated first.  Entries already present
+        with identical ordered ``member``/``manager`` reference lists are
+        skipped (a missing attribute and an empty list are equivalent); an
+        existing entry with different reference values, or any schema on the
+        target Server, raises :class:`LDAPDefinitionError` and no entry is
+        written.  All checks and the commit happen under the server DIT lock
+        so concurrent searches observe either the whole batch or none of it.
+        """
+        definition = read_fixture_json_file(json_entry_file)
+        plans = validate_fixture_definition(definition)
+
+        server = self.connection.server
+        if server.schema is not None:
+            self.connection.last_error = 'invalid fixture import, target Mock server has a schema'
+            if log_enabled(ERROR):
+                log(ERROR, '<%s> for <%s>', self.connection.last_error, self.connection)
+            raise LDAPDefinitionError(self.connection.last_error)
+
+        with server.dit_lock:
+            pending = []  # (dn, raw) entries that must be added
+            batch_dns = {}  # dn -> raw of entries already planned inside this batch
+            for dn, raw in plans:
+                if dn in batch_dns:
+                    if batch_dns[dn] != raw:
+                        raise LDAPDefinitionError('invalid fixture batch: duplicate entry %s with different values' % dn)
+                    continue
+
+                existing = server.dit[dn] if dn in server.dit else None
+                if existing is not None:
+                    self._check_fixture_entry_compatible(dn, existing, raw)
+                    # identical reference groups: keep the existing entry and skip this one
+                else:
+                    batch_dns[dn] = raw
+                    pending.append((dn, raw))
+
+            # All conflict checks succeeded: commit the new entries as one batch.
+            for dn, raw in pending:
+                self.add_entry(dn, raw, validate=False)
+
+        return None
+
+    def _fixture_reference_groups(self, entry, dn):
+        """Return the decoded ``member``/``manager`` lists of a stored DIT
+        entry, normalizing absent attributes to empty lists."""
+        groups = {}
+        for attribute_name in FIXTURE_ATTRIBUTE_NAMES:
+            values = entry.get(attribute_name)
+            if values is None:
+                groups[attribute_name] = []
+            elif isinstance(values, SEQUENCE_TYPES) and not isinstance(values, (str, bytes)):
+                decoded = []
+                for value in values:
+                    if isinstance(value, bytes):
+                        try:
+                            decoded.append(value.decode('utf-8'))
+                        except UnicodeDecodeError as exc:
+                            raise LDAPDefinitionError('existing entry %s has a non-UTF-8 %s reference'
+                                                      % (dn, attribute_name)) from exc
+                    else:
+                        decoded.append(to_unicode(value))
+                groups[attribute_name] = decoded
+            elif isinstance(values, bytes):
+                try:
+                    groups[attribute_name] = [values.decode('utf-8')]
+                except UnicodeDecodeError as exc:
+                    raise LDAPDefinitionError('existing entry %s has a non-UTF-8 %s reference'
+                                              % (dn, attribute_name)) from exc
+            else:
+                groups[attribute_name] = [to_unicode(values)]
+        return groups
+
+    def _check_fixture_entry_compatible(self, dn, existing_entry, planned_raw):
+        existing_groups = self._fixture_reference_groups(existing_entry, dn)
+        for attribute_name in FIXTURE_ATTRIBUTE_NAMES:
+            planned_values = planned_raw.get(attribute_name, [])
+            if existing_groups[attribute_name] != planned_values:
+                self.connection.last_error = ('fixture import conflict: entry %s already exists with '
+                                              'different %s values' % (dn, attribute_name))
+                if log_enabled(ERROR):
+                    log(ERROR, '<%s> for <%s>', self.connection.last_error, self.connection)
+                raise LDAPDefinitionError(self.connection.last_error)
 
     def entries_from_dict(self, dict_entries):
         if 'entries' not in dict_entries:
@@ -678,45 +770,51 @@ class MockBaseStrategy(object):
 
         filter_root = parse_filter(request['filter'], self.connection.server.schema, auto_escape=True, auto_encode=False, validator=self.connection.server.custom_validator, check_names=self.connection.check_names)
         candidates = []
-        if scope == 0:  # base object
-            if base in self.connection.server.dit or base.lower() == 'cn=schema':
-                candidates.append(base)
-        elif scope == 1:  # single level
-            for entry in self.connection.server.dit:
-                if entry.lower().endswith(base.lower()) and ',' not in entry[:-len(base) - 1]:  # only leafs without commas in the remaining dn
-                    candidates.append(entry)
-        elif scope == 2:  # whole subtree
-            for entry in self.connection.server.dit:
-                if entry.lower().endswith(base.lower()):
-                    candidates.append(entry)
+        result_code = RESULT_SUCCESS
+        message = ''
+        # Hold the DIT lock for the whole read/snapshot phase so a concurrent
+        # fixture batch commit (which holds the same lock for its full check
+        # and commit) is observed either before or after the complete batch.
+        with self.connection.server.dit_lock:
+            if scope == 0:  # base object
+                if base in self.connection.server.dit or base.lower() == 'cn=schema':
+                    candidates.append(base)
+            elif scope == 1:  # single level
+                for entry in self.connection.server.dit:
+                    if entry.lower().endswith(base.lower()) and ',' not in entry[:-len(base) - 1]:  # only leafs without commas in the remaining dn
+                        candidates.append(entry)
+            elif scope == 2:  # whole subtree
+                for entry in self.connection.server.dit:
+                    if entry.lower().endswith(base.lower()):
+                        candidates.append(entry)
 
-        if not candidates:  # incorrect base
-            result_code = RESULT_NO_SUCH_OBJECT
-            message = 'incorrect base object'
-        else:
-            matched = self.evaluate_filter_node(filter_root, candidates)
-            if self.connection.raise_exceptions and 0 < request['sizeLimit'] < len(matched):
-                result_code = 4
-                message = 'size limit exceeded'
+            if not candidates:  # incorrect base
+                result_code = RESULT_NO_SUCH_OBJECT
+                message = 'incorrect base object'
             else:
-                for match in matched:
-                    responses.append({
-                        'object': match,
-                        'attributes': [{'type': attribute,
-                                        'vals': [] if request['typesOnly'] else self.connection.server.dit[match][attribute]}
-                                       for attribute in self.connection.server.dit[match]
-                                       if attribute.lower() in attributes or ALL_ATTRIBUTES in attributes]
-                    })
-                    if '+' not in attributes:  # remove operational attributes
-                        for op_attr in self.operational_attributes:
-                            if op_attr.lower() in attributes:
-                                # if the op_attr was explicitly requested, then keep it
-                                continue
-                            for i, attr in enumerate(responses[len(responses)-1]['attributes']):
-                                if attr['type'] == op_attr:
-                                    del responses[len(responses)-1]['attributes'][i]
-                result_code = 0
-                message = ''
+                matched = self.evaluate_filter_node(filter_root, candidates)
+                if self.connection.raise_exceptions and 0 < request['sizeLimit'] < len(matched):
+                    result_code = 4
+                    message = 'size limit exceeded'
+                else:
+                    for match in matched:
+                        responses.append({
+                            'object': match,
+                            'attributes': [{'type': attribute,
+                                            'vals': [] if request['typesOnly'] else self.connection.server.dit[match][attribute]}
+                                           for attribute in self.connection.server.dit[match]
+                                           if attribute.lower() in attributes or ALL_ATTRIBUTES in attributes]
+                        })
+                        if '+' not in attributes:  # remove operational attributes
+                            for op_attr in self.operational_attributes:
+                                if op_attr.lower() in attributes:
+                                    # if the op_attr was explicitly requested, then keep it
+                                    continue
+                                for i, attr in enumerate(responses[len(responses)-1]['attributes']):
+                                    if attr['type'] == op_attr:
+                                        del responses[len(responses)-1]['attributes'][i]
+                    result_code = 0
+                    message = ''
 
         result = {'resultCode': result_code,
                   'matchedDN': '',
